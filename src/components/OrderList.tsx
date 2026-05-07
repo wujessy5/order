@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { fetchOrdersFromDB, updateOrderStatusInDB, deleteOrderFromDB } from '@/utils/supabase';
+import { supabase } from '@/utils/supabase';
 import type { Order } from '@/types';
 
 const statusConfig: Record<Order['status'], { label: string; color: string; bgColor: string }> = {
@@ -8,6 +8,23 @@ const statusConfig: Record<Order['status'], { label: string; color: string; bgCo
   processing: { label: '处理中', color: 'text-cyan-600', bgColor: 'bg-cyan-100' },
   completed: { label: '已完成', color: 'text-green-600', bgColor: 'bg-green-100' }
 };
+
+interface OrderRecord {
+  id: string;
+  external_code: string;
+  sender_name: string;
+  sender_phone: string;
+  sender_address: string;
+  receiver_name: string;
+  receiver_phone: string;
+  receiver_address: string;
+  weight: number;
+  quantity: number;
+  temperature: string;
+  remark: string;
+  status: Order['status'];
+  created_at: string;
+}
 
 export default function OrderList() {
   const [orders, setOrders] = useState<Order[]>([]);
@@ -31,31 +48,54 @@ export default function OrderList() {
     return async () => {
       setLoading(true);
       try {
-        const { data, count } = await fetchOrdersFromDB(
-          pagination.current,
-          pagination.pageSize,
-          filters
-        );
+        let query = supabase
+          .from('orders')
+          .select('*', { count: 'exact' })
+          .order('created_at', { ascending: false });
 
-        const mappedOrders: Order[] = data.map((record) => ({
-          id: record.id,
-          externalCode: record.external_code,
-          senderName: record.sender_name,
-          senderPhone: record.sender_phone,
-          senderAddress: record.sender_address,
-          receiverName: record.receiver_name,
-          receiverPhone: record.receiver_phone,
-          receiverAddress: record.receiver_address,
-          weight: record.weight,
-          quantity: record.quantity,
-          temperature: record.temperature,
-          remark: record.remark,
-          status: record.status as Order['status'],
-          createdAt: record.created_at
-        }));
-        
-        setOrders(mappedOrders);
-        setPagination(prev => ({ ...prev, total: count || 0 }));
+        if (filters.externalCode) {
+          query = query.ilike('external_code', `%${filters.externalCode}%`);
+        }
+
+        if (filters.receiverName) {
+          query = query.ilike('receiver_name', `%${filters.receiverName}%`);
+        }
+
+        if (filters.startDate) {
+          query = query.gte('created_at', `${filters.startDate}T00:00:00`);
+        }
+
+        if (filters.endDate) {
+          query = query.lte('created_at', `${filters.endDate}T23:59:59`);
+        }
+
+        const { data, count, error } = await query
+          .range((pagination.current - 1) * pagination.pageSize, pagination.current * pagination.pageSize - 1);
+
+        if (error) {
+          console.error('Failed to fetch orders:', error);
+          setOrders([]);
+          setPagination(prev => ({ ...prev, total: 0 }));
+        } else {
+          const mappedOrders: Order[] = (data || []).map((record: OrderRecord) => ({
+            id: record.id,
+            externalCode: record.external_code,
+            senderName: record.sender_name,
+            senderPhone: record.sender_phone,
+            senderAddress: record.sender_address,
+            receiverName: record.receiver_name,
+            receiverPhone: record.receiver_phone,
+            receiverAddress: record.receiver_address,
+            weight: record.weight,
+            quantity: record.quantity,
+            temperature: record.temperature,
+            remark: record.remark,
+            status: record.status,
+            createdAt: record.created_at
+          }));
+          setOrders(mappedOrders);
+          setPagination(prev => ({ ...prev, total: count || 0 }));
+        }
       } catch (error) {
         console.error('Fetch orders error:', error);
         setOrders([]);
@@ -71,13 +111,25 @@ export default function OrderList() {
   }, [fetchOrders]);
 
   const handleStatusChange = async (id: string, status: Order['status']) => {
-    await updateOrderStatusInDB(id, status);
-    await fetchOrders();
+    const { error } = await supabase
+      .from('orders')
+      .update({ status })
+      .eq('id', id);
+    
+    if (!error) {
+      await fetchOrders();
+    }
   };
 
   const handleDelete = async (id: string) => {
-    await deleteOrderFromDB(id);
-    await fetchOrders();
+    const { error } = await supabase
+      .from('orders')
+      .delete()
+      .eq('id', id);
+    
+    if (!error) {
+      await fetchOrders();
+    }
     setConfirmDeleteId(null);
   };
 

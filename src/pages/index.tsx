@@ -54,13 +54,12 @@ export default function Home() {
         remark: o.remark
       }));
       addOrders(ordersToSubmit);
-      alert(`成功提交 ${ordersToSubmit.length} 条订单`);
       setCurrentStep('upload');
       setParsedData(null);
       setMapping(null);
       setOrders([]);
     } catch (error) {
-      alert('提交失败，请重试');
+      console.error('提交失败:', error);
     }
   };
 
