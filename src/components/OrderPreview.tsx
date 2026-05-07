@@ -1,5 +1,7 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import type { MappedOrder, ValidationError } from '@/utils/excelParser';
+import { getOrders } from '@/utils/storage';
+import { insertOrdersBatch } from '@/utils/supabase';
 
 interface OrderPreviewProps {
   orders: MappedOrder[];
@@ -113,31 +115,63 @@ function getFieldLabel(field: string): string {
 
 export default function OrderPreview({ orders: initialOrders, onConfirm, onBack }: OrderPreviewProps) {
   const [orders, setOrders] = useState<MappedOrder[]>(initialOrders);
+  const [existingOrders, setExistingOrders] = useState<{ externalCode: string }[]>([]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState(0);
+  const [submitResult, setSubmitResult] = useState<{ success: number; failed: number; errors: string[] } | null>(null);
+
+  useEffect(() => {
+    const savedOrders = getOrders();
+    setExistingOrders(savedOrders.map(o => ({ externalCode: o.externalCode })));
+  }, []);
 
   const duplicateInfo = useMemo(() => {
-    const codeMap = new Map<string, number[]>();
+    const codeMap = new Map<string, { currentBatch: number[], existing: boolean }>();
     
+    existingOrders.forEach(order => {
+      if (order.externalCode) {
+        const code = order.externalCode.trim();
+        if (!codeMap.has(code)) {
+          codeMap.set(code, { currentBatch: [], existing: false });
+        }
+        codeMap.get(code)!.existing = true;
+      }
+    });
+
     orders.forEach((order, index) => {
       if (order.externalCode) {
         const code = order.externalCode.trim();
         if (!codeMap.has(code)) {
-          codeMap.set(code, []);
+          codeMap.set(code, { currentBatch: [], existing: false });
         }
-        codeMap.get(code)!.push(index);
+        codeMap.get(code)!.currentBatch.push(index);
       }
     });
 
     const duplicates: Record<number, string> = {};
-    codeMap.forEach((indices, code) => {
-      if (indices.length > 1) {
-        indices.forEach(index => {
-          duplicates[index] = `与第${indices.filter(i => i !== index).map(i => i + 2).join('、')}行重复`;
+    codeMap.forEach((info, code) => {
+      const { currentBatch, existing } = info;
+      
+      if (currentBatch.length > 1 || existing) {
+        currentBatch.forEach(index => {
+          const messages: string[] = [];
+          
+          if (currentBatch.length > 1) {
+            const otherIndices = currentBatch.filter(i => i !== index);
+            messages.push(`与第${otherIndices.map(i => i + 2).join('、')}行重复`);
+          }
+          
+          if (existing) {
+            messages.push('与已存在订单重复');
+          }
+          
+          duplicates[index] = messages.join('；');
         });
       }
     });
 
     return duplicates;
-  }, [orders]);
+  }, [orders, existingOrders]);
 
   const validateOrder = useCallback((order: MappedOrder, rowIndex: number): ValidationError[] => {
     const errors: ValidationError[] = [];
@@ -231,6 +265,61 @@ export default function OrderPreview({ orders: initialOrders, onConfirm, onBack 
     };
     setOrders(prevOrders => [...prevOrders, newOrder]);
   }, [orders.length]);
+
+  const handleSubmit = useCallback(async () => {
+    const currentHasErrors = orders.some(o => !o._valid);
+    if (currentHasErrors) {
+      alert('存在验证错误，请先修正所有错误后再提交');
+      return;
+    }
+
+    setIsSubmitting(true);
+    setSubmitProgress(0);
+    setSubmitResult(null);
+
+    try {
+      const validOrders = orders.filter(o => o._valid);
+      const ordersToInsert = validOrders.map(order => ({
+        external_code: order.externalCode,
+        sender_name: order.senderName,
+        sender_phone: order.senderPhone,
+        sender_address: order.senderAddress,
+        receiver_name: order.receiverName,
+        receiver_phone: order.receiverPhone,
+        receiver_address: order.receiverAddress,
+        weight: typeof order.weight === 'number' ? order.weight : parseFloat(String(order.weight)) || 0,
+        quantity: typeof order.quantity === 'number' ? order.quantity : parseInt(String(order.quantity), 10) || 1,
+        temperature: order.temperature,
+        remark: order.remark
+      }));
+
+      const interval = setInterval(() => {
+        setSubmitProgress(prev => {
+          if (prev >= 90) return prev;
+          return prev + Math.random() * 10;
+        });
+      }, 200);
+
+      const result = await insertOrdersBatch(ordersToInsert);
+      
+      clearInterval(interval);
+      setSubmitProgress(100);
+
+      setSubmitResult(result);
+      
+      if (result.success > 0) {
+        onConfirm();
+      }
+    } catch (error) {
+      setSubmitResult({
+        success: 0,
+        failed: orders.filter(o => o._valid).length,
+        errors: [(error as Error).message]
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  }, [orders, onConfirm]);
 
   const exportToExcel = useCallback(() => {
     const headers = [
@@ -502,23 +591,97 @@ export default function OrderPreview({ orders: initialOrders, onConfirm, onBack 
         </div>
       </div>
 
+      {isSubmitting && (
+        <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-sm text-blue-700">正在提交订单...</span>
+            <span className="text-sm font-medium text-blue-700">{Math.round(submitProgress)}%</span>
+          </div>
+          <div className="w-full bg-blue-200 rounded-full h-2">
+            <div 
+              className="bg-blue-600 h-2 rounded-full transition-all duration-200"
+              style={{ width: `${submitProgress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {submitResult && (
+        <div className={`mb-4 p-4 border rounded-lg ${
+          submitResult.success > 0 ? 'bg-green-50 border-green-200' : 'bg-red-50 border-red-200'
+        }`}>
+          <div className="flex items-center gap-2 mb-2">
+            {submitResult.success > 0 ? (
+              <svg className="w-5 h-5 text-green-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+              </svg>
+            ) : (
+              <svg className="w-5 h-5 text-red-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+            )}
+            <span className={`font-medium ${
+              submitResult.success > 0 ? 'text-green-800' : 'text-red-800'
+            }`}>提交结果汇总</span>
+          </div>
+          <p className="text-sm text-gray-700">
+            成功：{submitResult.success} 条，失败：{submitResult.failed} 条
+          </p>
+          {submitResult.errors.length > 0 && (
+            <div className="mt-2 max-h-32 overflow-y-auto">
+              <ul className="space-y-1">
+                {submitResult.errors.slice(0, 10).map((error, index) => (
+                  <li key={index} className="text-sm text-red-600">{error}</li>
+                ))}
+                {submitResult.errors.length > 10 && (
+                  <li className="text-sm text-red-500">... 还有 {submitResult.errors.length - 10} 条错误</li>
+                )}
+              </ul>
+            </div>
+          )}
+          <button
+            onClick={() => setSubmitResult(null)}
+            className="mt-3 px-4 py-1 text-sm text-blue-600 hover:bg-blue-100 rounded transition-colors"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
       <div className="flex justify-end gap-3 mt-4">
         <button
           onClick={onBack}
-          className="px-4 py-2 text-gray-600 bg-gray-100 rounded-lg hover:bg-gray-200 transition-colors"
+          disabled={isSubmitting}
+          className={`px-4 py-2 rounded-lg transition-colors ${
+            isSubmitting 
+              ? 'bg-gray-200 text-gray-400 cursor-not-allowed'
+              : 'text-gray-600 bg-gray-100 hover:bg-gray-200'
+          }`}
         >
           返回修改
         </button>
         <button
-          onClick={onConfirm}
-          disabled={hasErrors}
-          className={`px-6 py-2 rounded-lg font-medium transition-colors ${
-            hasErrors
+          onClick={handleSubmit}
+          disabled={hasErrors || isSubmitting}
+          className={`px-6 py-2 rounded-lg font-medium transition-colors flex items-center gap-2 ${
+            hasErrors || isSubmitting
               ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
               : 'bg-blue-500 text-white hover:bg-blue-600'
           }`}
         >
-          {hasErrors ? '请先修正错误' : '确认提交订单'}
+          {isSubmitting ? (
+            <>
+              <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+              </svg>
+              提交中...
+            </>
+          ) : hasErrors ? (
+            '请先修正错误'
+          ) : (
+            '确认提交订单'
+          )}
         </button>
       </div>
     </div>

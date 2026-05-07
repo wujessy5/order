@@ -9,6 +9,7 @@
     "lint": "next lint"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.105.3",
     "@types/node": "20.11.0",
     "@types/react": "18.2.48",
     "@types/react-dom": "18.2.18",
