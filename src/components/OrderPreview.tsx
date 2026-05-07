@@ -1,0 +1,526 @@
+import { useState, useMemo, useCallback } from 'react';
+import type { MappedOrder, ValidationError } from '@/utils/excelParser';
+
+interface OrderPreviewProps {
+  orders: MappedOrder[];
+  onConfirm: () => void;
+  onBack: () => void;
+}
+
+const ALLOWED_TEMPERATURES = ['常温', '冷藏', '冷冻'];
+const PHONE_REGEX = /^1[3-9]\d{9}$/;
+
+function cleanPhoneNumber(value: string): string {
+  return value.replace(/[^\d]/g, '');
+}
+
+interface EditableCellProps {
+  value: string | number;
+  field: string;
+  rowIndex: number;
+  onChange: (value: string | number) => void;
+  errors: ValidationError[];
+}
+
+function EditableCell({ value, field, rowIndex, onChange, errors }: EditableCellProps) {
+  const [isEditing, setIsEditing] = useState(false);
+  const [editValue, setEditValue] = useState(String(value));
+  const hasError = errors.some(e => e.field === field);
+  const fieldError = errors.find(e => e.field === field);
+
+  const handleBlur = () => {
+    setIsEditing(false);
+    if (editValue !== String(value)) {
+      let finalValue: string | number = editValue;
+      if (field === 'weight') {
+        finalValue = parseFloat(editValue) || 0;
+      } else if (field === 'quantity') {
+        finalValue = parseInt(editValue, 10) || 0;
+      }
+      onChange(finalValue);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter') {
+      handleBlur();
+    } else if (e.key === 'Escape') {
+      setEditValue(String(value));
+      setIsEditing(false);
+    }
+  };
+
+  const handleDoubleClick = () => {
+    setEditValue(String(value));
+    setIsEditing(true);
+  };
+
+  return (
+    <td
+      className={`relative px-3 py-2 text-sm border-b ${
+        hasError ? 'bg-red-50' : 'hover:bg-gray-50'
+      } ${isEditing ? 'bg-yellow-50' : ''}`}
+      onDoubleClick={handleDoubleClick}
+    >
+      {isEditing ? (
+        <input
+          type={field === 'weight' || field === 'quantity' ? 'number' : 'text'}
+          value={editValue}
+          onChange={(e) => setEditValue(e.target.value)}
+          onBlur={handleBlur}
+          onKeyDown={handleKeyDown}
+          autoFocus
+          className="w-full px-2 py-1 border border-blue-400 rounded focus:outline-none focus:ring-2 focus:ring-blue-200"
+          placeholder={`请输入${getFieldLabel(field)}`}
+          min={field === 'quantity' ? '1' : '0'}
+          step={field === 'weight' ? '0.1' : undefined}
+        />
+      ) : (
+        <span className={`truncate ${hasError ? 'text-red-600 font-medium' : 'text-gray-800'}`}>
+          {String(value) || '-'}
+        </span>
+      )}
+      {hasError && !isEditing && (
+        <span className="absolute top-0 right-0 transform translate-x-1 -translate-y-1">
+          <span className="relative group">
+            <span className="inline-flex items-center justify-center w-4 h-4 bg-red-500 text-white text-xs rounded-full">!</span>
+            <span className="absolute top-full left-1/2 transform -translate-x-1/2 mt-1 px-2 py-1 bg-gray-800 text-white text-xs rounded shadow-lg opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-10">
+              {fieldError?.message}
+            </span>
+          </span>
+        </span>
+      )}
+    </td>
+  );
+}
+
+function getFieldLabel(field: string): string {
+  const labels: Record<string, string> = {
+    externalCode: '外部编码',
+    senderName: '发件人姓名',
+    senderPhone: '发件人电话',
+    senderAddress: '发件人地址',
+    receiverName: '收件人姓名',
+    receiverPhone: '收件人电话',
+    receiverAddress: '收件人地址',
+    weight: '重量(kg)',
+    quantity: '件数',
+    temperature: '温层',
+    remark: '备注'
+  };
+  return labels[field] || field;
+}
+
+export default function OrderPreview({ orders: initialOrders, onConfirm, onBack }: OrderPreviewProps) {
+  const [orders, setOrders] = useState<MappedOrder[]>(initialOrders);
+
+  const duplicateInfo = useMemo(() => {
+    const codeMap = new Map<string, number[]>();
+    
+    orders.forEach((order, index) => {
+      if (order.externalCode) {
+        const code = order.externalCode.trim();
+        if (!codeMap.has(code)) {
+          codeMap.set(code, []);
+        }
+        codeMap.get(code)!.push(index);
+      }
+    });
+
+    const duplicates: Record<number, string> = {};
+    codeMap.forEach((indices, code) => {
+      if (indices.length > 1) {
+        indices.forEach(index => {
+          duplicates[index] = `与第${indices.filter(i => i !== index).map(i => i + 2).join('、')}行重复`;
+        });
+      }
+    });
+
+    return duplicates;
+  }, [orders]);
+
+  const validateOrder = useCallback((order: MappedOrder, rowIndex: number): ValidationError[] => {
+    const errors: ValidationError[] = [];
+    
+    const requiredFields = [
+      { key: 'senderName' as const, label: '发件人姓名' },
+      { key: 'senderPhone' as const, label: '发件人电话' },
+      { key: 'senderAddress' as const, label: '发件人地址' },
+      { key: 'receiverName' as const, label: '收件人姓名' },
+      { key: 'receiverPhone' as const, label: '收件人电话' },
+      { key: 'receiverAddress' as const, label: '收件人地址' },
+      { key: 'weight' as const, label: '重量(kg)' },
+      { key: 'quantity' as const, label: '件数' },
+      { key: 'temperature' as const, label: '温层' },
+    ];
+
+    requiredFields.forEach(({ key, label }) => {
+      const value = order[key];
+      
+      if (!value && value !== 0) {
+        errors.push({ rowIndex, field: key, message: `${label}不能为空` });
+      } else if (key === 'senderPhone' || key === 'receiverPhone') {
+        const cleaned = cleanPhoneNumber(String(value));
+        if (cleaned && !PHONE_REGEX.test(cleaned)) {
+          errors.push({ rowIndex, field: key, message: `${label}格式不正确（应为11位手机号）` });
+        }
+      } else if (key === 'weight') {
+        const numValue = typeof value === 'number' ? value : parseFloat(String(value));
+        if (!isNaN(numValue) && numValue <= 0) {
+          errors.push({ rowIndex, field: key, message: `${label}必须为正数` });
+        }
+      } else if (key === 'quantity') {
+        const numValue = typeof value === 'number' ? value : parseInt(String(value), 10);
+        if (!isNaN(numValue) && (numValue <= 0 || !Number.isInteger(numValue))) {
+          errors.push({ rowIndex, field: key, message: `${label}必须为正整数` });
+        }
+      } else if (key === 'temperature') {
+        if (value && !ALLOWED_TEMPERATURES.includes(String(value))) {
+          errors.push({ rowIndex, field: key, message: `${label}必须为常温、冷藏或冷冻之一` });
+        }
+      }
+    });
+
+    return errors;
+  }, []);
+
+  const updateField = useCallback((rowIndex: number, field: string, value: string | number) => {
+    setOrders(prevOrders => {
+      const newOrders = [...prevOrders];
+      const order = { ...newOrders[rowIndex] };
+      
+      (order as any)[field] = value;
+      
+      const errors = validateOrder(order, rowIndex + 2);
+      order._errors = errors;
+      order._valid = errors.length === 0;
+      
+      newOrders[rowIndex] = order;
+      return newOrders;
+    });
+  }, [validateOrder]);
+
+  const deleteRow = useCallback((rowIndex: number) => {
+    setOrders(prevOrders => prevOrders.filter((_, i) => i !== rowIndex));
+  }, []);
+
+  const addRow = useCallback(() => {
+    const rowIndex = orders.length + 2;
+    const newOrder: MappedOrder = {
+      externalCode: '',
+      senderName: '',
+      senderPhone: '',
+      senderAddress: '',
+      receiverName: '',
+      receiverPhone: '',
+      receiverAddress: '',
+      weight: 0,
+      quantity: 1,
+      temperature: '常温',
+      remark: '',
+      _valid: false,
+      _errors: [
+        { rowIndex, field: 'senderName', message: '发件人姓名不能为空' },
+        { rowIndex, field: 'senderPhone', message: '发件人电话不能为空' },
+        { rowIndex, field: 'senderAddress', message: '发件人地址不能为空' },
+        { rowIndex, field: 'receiverName', message: '收件人姓名不能为空' },
+        { rowIndex, field: 'receiverPhone', message: '收件人电话不能为空' },
+        { rowIndex, field: 'receiverAddress', message: '收件人地址不能为空' },
+        { rowIndex, field: 'weight', message: '重量(kg)必须为正数' },
+      ]
+    };
+    setOrders(prevOrders => [...prevOrders, newOrder]);
+  }, [orders.length]);
+
+  const exportToExcel = useCallback(() => {
+    const headers = [
+      { key: 'externalCode', label: '外部编码' },
+      { key: 'senderName', label: '发件人姓名' },
+      { key: 'senderPhone', label: '发件人电话' },
+      { key: 'senderAddress', label: '发件人地址' },
+      { key: 'receiverName', label: '收件人姓名' },
+      { key: 'receiverPhone', label: '收件人电话' },
+      { key: 'receiverAddress', label: '收件人地址' },
+      { key: 'weight', label: '重量(kg)' },
+      { key: 'quantity', label: '件数' },
+      { key: 'temperature', label: '温层' },
+      { key: 'remark', label: '备注' },
+    ];
+
+    let csv = headers.map(h => h.label).join(',') + '\n';
+    
+    orders.forEach(order => {
+      const row = headers.map(h => {
+        const value = (order as any)[h.key];
+        const escaped = String(value).replace(/"/g, '""');
+        return `"${escaped}"`;
+      });
+      csv += row.join(',') + '\n';
+    });
+
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.setAttribute('href', url);
+    link.setAttribute('download', `订单数据_${new Date().toISOString().split('T')[0]}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }, [orders]);
+
+  const allErrors = useMemo(() => {
+    const errors: { rowIndex: number; field: string; message: string }[] = [];
+    orders.forEach((order, index) => {
+      errors.push(...order._errors);
+    });
+    return errors;
+  }, [orders]);
+
+  const validOrders = orders.filter(o => o._valid);
+  const invalidOrders = orders.filter(o => !o._valid);
+  const hasErrors = invalidOrders.length > 0;
+
+  return (
+    <div className="w-full bg-white rounded-xl shadow-lg p-6">
+      <div className="flex items-center justify-between mb-4">
+        <h3 className="text-lg font-semibold text-gray-800">订单预览 (共 {orders.length} 条)</h3>
+        <div className="flex gap-2">
+          <button
+            onClick={addRow}
+            className="px-4 py-2 text-sm text-green-600 bg-green-50 border border-green-200 rounded-lg hover:bg-green-100 transition-colors flex items-center gap-1"
+          >
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+            </svg>
+            新增行
+          </button>
+          <button
+            onClick={exportToExcel}
+            className="px-4 py-2 text-sm text-blue-600 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors flex items-center gap-1"
+          >
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            </svg>
+            导出Excel
+          </button>
+        </div>
+      </div>
+
+      {allErrors.length > 0 && (
+        <div className="mb-4 p-4 bg-red-50 border border-red-200 rounded-lg">
+          <div className="flex items-start">
+            <svg className="w-5 h-5 text-red-600 mt-0.5 mr-2 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            <div className="flex-1">
+              <p className="font-medium text-red-800">数据验证失败</p>
+              <p className="text-sm text-red-700">
+                发现 {allErrors.length} 处错误，请修正后再提交。
+              </p>
+            </div>
+          </div>
+          
+          <div className="mt-3 max-h-40 overflow-y-auto">
+            <ul className="space-y-1">
+              {allErrors.slice(0, 30).map((error, index) => (
+                <li key={index} className="text-sm text-red-600 flex items-start">
+                  <span className="font-medium">第{error.rowIndex}行，{getFieldLabel(error.field)}:</span>
+                  <span className="ml-1">{error.message}</span>
+                </li>
+              ))}
+              {allErrors.length > 30 && (
+                <li className="text-sm text-red-500">... 还有 {allErrors.length - 30} 条错误</li>
+              )}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+        <div className="flex items-start">
+          <svg className="w-5 h-5 text-blue-600 mt-0.5 mr-2 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+          <div>
+            <p className="font-medium text-blue-800">数据验证结果</p>
+            <p className="text-sm text-blue-700">
+              共 {orders.length} 条记录，其中 {validOrders.length} 条验证通过，{invalidOrders.length} 条存在错误。
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="relative overflow-x-auto" style={{ maxHeight: '600px' }}>
+        <div className="min-w-[1200px]">
+          <table className="w-full border-collapse">
+            <thead>
+              <tr className="bg-gray-100 sticky top-0 z-10">
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '60px' }}>行号</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '80px' }}>状态</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '120px' }}>外部编码</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '100px' }}>发件人姓名</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '120px' }}>发件人电话</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '200px' }}>发件人地址</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '100px' }}>收件人姓名</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '120px' }}>收件人电话</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '200px' }}>收件人地址</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '80px' }}>重量(kg)</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '60px' }}>件数</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '80px' }}>温层</th>
+                <th className="px-3 py-2 text-left text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '120px' }}>备注</th>
+                <th className="px-3 py-2 text-center text-sm font-medium text-gray-600 border-b bg-gray-100" style={{ minWidth: '60px' }}>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {orders.map((order, index) => {
+                const hasDuplicate = !!duplicateInfo[index];
+                const isInvalid = !order._valid;
+                
+                return (
+                  <tr 
+                    key={index} 
+                    className={`hover:bg-gray-50 transition-colors ${
+                      isInvalid ? 'bg-red-50' : hasDuplicate ? 'bg-yellow-50' : ''
+                    }`}
+                  >
+                    <td className="px-3 py-2 text-sm font-medium text-gray-600 border-b bg-gray-50">
+                      {index + 2}
+                    </td>
+                    <td className="px-3 py-2 border-b">
+                      <div className="flex items-center gap-2">
+                        {order._valid ? (
+                          <svg className="w-5 h-5 text-green-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                          </svg>
+                        ) : (
+                          <svg className="w-5 h-5 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                          </svg>
+                        )}
+                        {hasDuplicate && (
+                          <span className="text-xs text-yellow-600 bg-yellow-100 px-2 py-0.5 rounded">重复</span>
+                        )}
+                      </div>
+                      {hasDuplicate && (
+                        <div className="text-xs text-yellow-600 mt-1">{duplicateInfo[index]}</div>
+                      )}
+                    </td>
+                    <EditableCell
+                      value={order.externalCode}
+                      field="externalCode"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'externalCode', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.senderName}
+                      field="senderName"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'senderName', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.senderPhone}
+                      field="senderPhone"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'senderPhone', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.senderAddress}
+                      field="senderAddress"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'senderAddress', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.receiverName}
+                      field="receiverName"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'receiverName', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.receiverPhone}
+                      field="receiverPhone"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'receiverPhone', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.receiverAddress}
+                      field="receiverAddress"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'receiverAddress', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.weight}
+                      field="weight"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'weight', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.quantity}
+                      field="quantity"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'quantity', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.temperature}
+                      field="temperature"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'temperature', value)}
+                      errors={order._errors}
+                    />
+                    <EditableCell
+                      value={order.remark}
+                      field="remark"
+                      rowIndex={index}
+                      onChange={(value) => updateField(index, 'remark', value)}
+                      errors={order._errors}
+                    />
+                    <td className="px-3 py-2 border-b text-center">
+                      <button
+                        onClick={() => deleteRow(index)}
+                        className="p-1.5 text-red-500 hover:bg-red-100 rounded transition-colors"
+                        title="删除此行"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                        </svg>
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="flex justify-end gap-3 mt-4">
+        <button
+          onClick={onBack}
+          className="px-4 py-2 text-gray-600 bg-gray-100 rounded-lg hover:bg-gray-200 transition-colors"
+        >
+          返回修改
+        </button>
+        <button
+          onClick={onConfirm}
+          disabled={hasErrors}
+          className={`px-6 py-2 rounded-lg font-medium transition-colors ${
+            hasErrors
+              ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+              : 'bg-blue-500 text-white hover:bg-blue-600'
+          }`}
+        >
+          {hasErrors ? '请先修正错误' : '确认提交订单'}
+        </button>
+      </div>
+    </div>
+  );
+}
