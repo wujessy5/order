@@ -1,7 +1,8 @@
-import { useState, useMemo, useCallback, useEffect } from 'react';
+import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import type { MappedOrder, ValidationError } from '@/utils/excelParser';
 import { getOrders } from '@/utils/storage';
 import { insertOrdersBatch } from '@/utils/supabase';
+import * as XLSX from 'xlsx';
 
 interface OrderPreviewProps {
   orders: MappedOrder[];
@@ -20,15 +21,25 @@ interface EditableCellProps {
   value: string | number;
   field: string;
   rowIndex: number;
+  colIndex: number;
   onChange: (value: string | number) => void;
   errors: ValidationError[];
+  onMove: (direction: 'next' | 'prev') => void;
 }
 
-function EditableCell({ value, field, rowIndex, onChange, errors }: EditableCellProps) {
+function EditableCell({ value, field, rowIndex, colIndex, onChange, errors, onMove }: EditableCellProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(String(value));
+  const inputRef = useRef<HTMLInputElement>(null);
   const hasError = errors.some(e => e.field === field);
   const fieldError = errors.find(e => e.field === field);
+
+  useEffect(() => {
+    if (isEditing && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [isEditing]);
 
   const handleBlur = () => {
     setIsEditing(false);
@@ -45,34 +56,40 @@ function EditableCell({ value, field, rowIndex, onChange, errors }: EditableCell
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
+      e.preventDefault();
       handleBlur();
+      onMove('next');
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      handleBlur();
+      onMove(e.shiftKey ? 'prev' : 'next');
     } else if (e.key === 'Escape') {
       setEditValue(String(value));
       setIsEditing(false);
     }
   };
 
-  const handleDoubleClick = () => {
+  const handleClick = () => {
     setEditValue(String(value));
     setIsEditing(true);
   };
 
   return (
     <td
-      className={`relative px-3 py-2 text-sm border-b ${
+      className={`relative px-3 py-2 text-sm border-b transition-colors ${
         hasError ? 'bg-red-50' : 'hover:bg-gray-50'
       } ${isEditing ? 'bg-yellow-50' : ''}`}
-      onDoubleClick={handleDoubleClick}
+      onClick={handleClick}
     >
       {isEditing ? (
         <input
+          ref={inputRef}
           type={field === 'weight' || field === 'quantity' ? 'number' : 'text'}
           value={editValue}
           onChange={(e) => setEditValue(e.target.value)}
           onBlur={handleBlur}
           onKeyDown={handleKeyDown}
-          autoFocus
-          className="w-full px-2 py-1 border border-blue-400 rounded focus:outline-none focus:ring-2 focus:ring-blue-200"
+          className="w-full px-2 py-1 border-2 border-blue-400 rounded focus:outline-none focus:ring-2 focus:ring-blue-200"
           placeholder={`请输入${getFieldLabel(field)}`}
           min={field === 'quantity' ? '1' : '0'}
           step={field === 'weight' ? '0.1' : undefined}
@@ -82,15 +99,12 @@ function EditableCell({ value, field, rowIndex, onChange, errors }: EditableCell
           {String(value) || '-'}
         </span>
       )}
-      {hasError && !isEditing && (
-        <span className="absolute top-0 right-0 transform translate-x-1 -translate-y-1">
-          <span className="relative group">
-            <span className="inline-flex items-center justify-center w-4 h-4 bg-red-500 text-white text-xs rounded-full">!</span>
-            <span className="absolute top-full left-1/2 transform -translate-x-1/2 mt-1 px-2 py-1 bg-gray-800 text-white text-xs rounded shadow-lg opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-10">
-              {fieldError?.message}
-            </span>
+      {hasError && (
+        <div className="absolute -bottom-6 left-1/2 transform -translate-x-1/2 z-20">
+          <span className="px-2 py-1 text-xs text-white bg-red-600 rounded whitespace-nowrap shadow-lg">
+            {fieldError?.message}
           </span>
-        </span>
+        </div>
       )}
     </td>
   );
@@ -234,6 +248,38 @@ export default function OrderPreview({ orders: initialOrders, onConfirm, onBack 
     });
   }, [validateOrder]);
 
+  const fields = ['externalCode', 'senderName', 'senderPhone', 'senderAddress', 'receiverName', 'receiverPhone', 'receiverAddress', 'weight', 'quantity', 'temperature', 'remark'];
+  
+  const handleCellMove = useCallback((rowIndex: number, colIndex: number, direction: 'next' | 'prev') => {
+    const totalRows = orders.length;
+    const totalCols = fields.length;
+    
+    let newRowIndex = rowIndex;
+    let newColIndex = colIndex;
+    
+    if (direction === 'next') {
+      newColIndex++;
+      if (newColIndex >= totalCols) {
+        newColIndex = 0;
+        newRowIndex++;
+        if (newRowIndex >= totalRows) {
+          newRowIndex = totalRows - 1;
+          newColIndex = totalCols - 1;
+        }
+      }
+    } else {
+      newColIndex--;
+      if (newColIndex < 0) {
+        newColIndex = totalCols - 1;
+        newRowIndex--;
+        if (newRowIndex < 0) {
+          newRowIndex = 0;
+          newColIndex = 0;
+        }
+      }
+    }
+  }, [orders.length]);
+
   const deleteRow = useCallback((rowIndex: number) => {
     setOrders(prevOrders => prevOrders.filter((_, i) => i !== rowIndex));
   }, []);
@@ -336,26 +382,19 @@ export default function OrderPreview({ orders: initialOrders, onConfirm, onBack 
       { key: 'remark', label: '备注' },
     ];
 
-    let csv = headers.map(h => h.label).join(',') + '\n';
-    
-    orders.forEach(order => {
-      const row = headers.map(h => {
-        const value = (order as any)[h.key];
-        const escaped = String(value).replace(/"/g, '""');
-        return `"${escaped}"`;
+    const data = orders.map(order => {
+      const row: Record<string, string | number> = {};
+      headers.forEach(h => {
+        row[h.label] = (order as any)[h.key] || '';
       });
-      csv += row.join(',') + '\n';
+      return row;
     });
 
-    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.setAttribute('href', url);
-    link.setAttribute('download', `订单数据_${new Date().toISOString().split('T')[0]}.csv`);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const worksheet = XLSX.utils.json_to_sheet(data);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, '订单数据');
+    
+    XLSX.writeFile(workbook, `订单数据_${new Date().toISOString().split('T')[0]}.xlsx`);
   }, [orders]);
 
   const allErrors = useMemo(() => {
@@ -499,77 +538,99 @@ export default function OrderPreview({ orders: initialOrders, onConfirm, onBack 
                       value={order.externalCode}
                       field="externalCode"
                       rowIndex={index}
+                      colIndex={0}
                       onChange={(value) => updateField(index, 'externalCode', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 0, direction)}
                     />
                     <EditableCell
                       value={order.senderName}
                       field="senderName"
                       rowIndex={index}
+                      colIndex={1}
                       onChange={(value) => updateField(index, 'senderName', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 1, direction)}
                     />
                     <EditableCell
                       value={order.senderPhone}
                       field="senderPhone"
                       rowIndex={index}
+                      colIndex={2}
                       onChange={(value) => updateField(index, 'senderPhone', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 2, direction)}
                     />
                     <EditableCell
                       value={order.senderAddress}
                       field="senderAddress"
                       rowIndex={index}
+                      colIndex={3}
                       onChange={(value) => updateField(index, 'senderAddress', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 3, direction)}
                     />
                     <EditableCell
                       value={order.receiverName}
                       field="receiverName"
                       rowIndex={index}
+                      colIndex={4}
                       onChange={(value) => updateField(index, 'receiverName', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 4, direction)}
                     />
                     <EditableCell
                       value={order.receiverPhone}
                       field="receiverPhone"
                       rowIndex={index}
+                      colIndex={5}
                       onChange={(value) => updateField(index, 'receiverPhone', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 5, direction)}
                     />
                     <EditableCell
                       value={order.receiverAddress}
                       field="receiverAddress"
                       rowIndex={index}
+                      colIndex={6}
                       onChange={(value) => updateField(index, 'receiverAddress', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 6, direction)}
                     />
                     <EditableCell
                       value={order.weight}
                       field="weight"
                       rowIndex={index}
+                      colIndex={7}
                       onChange={(value) => updateField(index, 'weight', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 7, direction)}
                     />
                     <EditableCell
                       value={order.quantity}
                       field="quantity"
                       rowIndex={index}
+                      colIndex={8}
                       onChange={(value) => updateField(index, 'quantity', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 8, direction)}
                     />
                     <EditableCell
                       value={order.temperature}
                       field="temperature"
                       rowIndex={index}
+                      colIndex={9}
                       onChange={(value) => updateField(index, 'temperature', value)}
                       errors={order._errors}
+                      onMove={(direction) => handleCellMove(index, 9, direction)}
                     />
                     <EditableCell
                       value={order.remark}
                       field="remark"
                       rowIndex={index}
+                      colIndex={10}
                       onChange={(value) => updateField(index, 'remark', value)}
+                      onMove={(direction) => handleCellMove(index, 10, direction)}
                       errors={order._errors}
                     />
                     <td className="px-3 py-2 border-b text-center">

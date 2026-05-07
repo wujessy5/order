@@ -10,7 +10,7 @@ import type { MappedOrder } from '@/utils/excelParser';
 type Step = 'upload' | 'mapping' | 'preview';
 
 export default function Home() {
-  const [activeTab, setActiveTab] = useState<'import' | 'list'>('import');
+  const [activeTab, setActiveTab] = useState<'import' | 'list'>('list');
   const [currentStep, setCurrentStep] = useState<Step>('upload');
   const [parsedData, setParsedData] = useState<ParsedExcelData | null>(null);
   const [mapping, setMapping] = useState<ColumnMapping | null>(null);
